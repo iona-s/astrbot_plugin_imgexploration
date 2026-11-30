@@ -14,6 +14,12 @@ from astrbot_plugin_imgexploration.core.models import SearchResultItem
 from astrbot_plugin_imgexploration.core.result_sender import send_search_results
 
 
+class GatewayRejected(RuntimeError):
+    """模拟网关明确拒绝：aiocqhttp 的 ActionFailed 带 retcode."""
+
+    retcode = 100
+
+
 def make_item(**overrides: object) -> SearchResultItem:
     values = {
         "title": "示例标题",
@@ -60,7 +66,7 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
         for platform, errors in (
             ("aiocqhttp", None),
             ("other", None),
-            ("other", [RuntimeError("rejected"), None]),
+            ("other", [GatewayRejected("rejected"), None]),
         ):
             with self.subTest(platform=platform, errors=errors):
                 event = make_event(platform, errors)
@@ -150,7 +156,7 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_forward_retry_drops_images_without_published_url(
         self,
     ) -> None:
-        event = make_event("aiocqhttp", [RuntimeError("rejected"), None])
+        event = make_event("aiocqhttp", [GatewayRejected("rejected"), None])
         items = [
             make_item(source="Ascii2d"),
             make_item(
@@ -184,7 +190,7 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
                     }
                 }
             )
-            event = make_event("aiocqhttp", [RuntimeError("rejected"), None])
+            event = make_event("aiocqhttp", [GatewayRejected("rejected"), None])
             items = [
                 make_item(thumbnail="https://encrypted-tbn0.gstatic.com/thumb.jpg"),
                 make_item(
@@ -325,10 +331,18 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(second[0].file.startswith("http://img.example/"))
 
+    async def test_ambiguous_forward_failure_does_not_duplicate(self) -> None:
+        event = make_event("aiocqhttp", [RuntimeError("connection lost"), None])
+
+        await send_search_results(event, [make_item(thumbnail="")])
+
+        # 回执丢失时消息可能已经送达，只发一次，不再降级重发
+        self.assertEqual(event.send.await_count, 1)
+
     async def test_forward_failure_without_removable_image_uses_normal_chain(
         self,
     ) -> None:
-        event = make_event("aiocqhttp", [RuntimeError("rejected"), None])
+        event = make_event("aiocqhttp", [GatewayRejected("rejected"), None])
 
         await send_search_results(event, [make_item(thumbnail="")])
 
@@ -344,7 +358,7 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_normal_failure_uses_plain_text_with_titles_and_urls(self) -> None:
         event = make_event(
             "aiocqhttp",
-            [RuntimeError("forward rejected"), RuntimeError("chain rejected"), None],
+            [GatewayRejected("forward rejected"), RuntimeError("chain rejected"), None],
         )
         items = [
             make_item(thumbnail=""),
@@ -377,7 +391,7 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
         for platform, side_effect in (
             ("aiocqhttp", None),
             ("telegram", None),
-            ("telegram", [RuntimeError("rejected"), None]),
+            ("telegram", [GatewayRejected("rejected"), None]),
         ):
             with self.subTest(platform=platform, plain_text=side_effect is not None):
                 event = make_event(platform, side_effect)

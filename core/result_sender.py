@@ -37,6 +37,12 @@ async def send_search_results(
             await send_forward_message(event, items, image_urls)
             return
         except Exception as e:
+            if not _is_definitive_send_failure(e):
+                # 结果不确定（例如回执丢失）时重发会让用户看到两份结果
+                logger.warning(
+                    f"[ImgExploration] 合并转发发送结果不确定，跳过降级以免重复: {e}"
+                )
+                return
             logger.warning(f"[ImgExploration] 合并转发发送失败，降级为普通消息: {e}")
 
     try:
@@ -48,6 +54,15 @@ async def send_search_results(
 
 # OneBot 接口偶尔会一直不返回，超时按失败处理，避免整次回复被拖住
 _QQ_ACTION_TIMEOUT_SECONDS = 15
+
+
+def _is_definitive_send_failure(exc: Exception) -> bool:
+    """判断发送失败是否来自网关的明确拒绝.
+
+    超时、断连等情况下消息可能已经发出，此时重试或降级会产生重复消息。
+    aiocqhttp 的 ActionFailed 带有 retcode，代表网关确实返回了失败。
+    """
+    return getattr(exc, "retcode", None) is not None
 
 
 async def _prepare_forward_images(
@@ -332,6 +347,12 @@ async def send_forward_message(
     try:
         await event.send(event.chain_result([Nodes(nodes=nodes)]))
     except Exception as e:
+        if not _is_definitive_send_failure(e):
+            # 回执丢失时消息可能已经送达，重试会让用户看到两张卡片
+            logger.warning(
+                f"[ImgExploration] 转发消息发送结果不确定，跳过重试以免重复: {e}"
+            )
+            raise
         logger.warning(
             f"[ImgExploration] 转发消息发送失败，尝试移除可疑或需外网下载的图片重试: {e}"
         )
