@@ -114,7 +114,7 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(images[0].file, f"http://img.example/{name}")
             self.assertTrue((Path(directory) / name).is_file())
 
-    async def test_forward_falls_back_to_thumbnail_when_image_host_fails(
+    async def test_forward_falls_back_to_base64_when_image_host_fails(
         self,
     ) -> None:
         with TemporaryDirectory() as directory:
@@ -140,7 +140,7 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
             nodes = get_nodes(event.send.await_args.args[0])
             images = [comp for comp in nodes[0].content if isinstance(comp, Image)]
             self.assertEqual(len(images), 1)
-            self.assertEqual(images[0].file, "https://source.example/remote-thumb.jpg")
+            self.assertTrue(images[0].file.startswith("base64://"))
 
     async def test_forward_retry_removes_only_suspicious_source_image(
         self,
@@ -151,7 +151,8 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
             make_item(
                 title="第二条目",
                 url="https://other.example/page",
-                thumbnail="https://other.example/thumb.jpg",
+                thumbnail="",
+                thumbnail_bytes=b"thumbnail",
             ),
         ]
 
@@ -171,12 +172,31 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
             texts = get_plain_texts(node.content)
             self.assertIn("链接:", texts[-1])
 
+    async def test_forward_retry_drops_remote_only_thumbnails(self) -> None:
+        event = make_event("aiocqhttp", [RuntimeError("rejected"), None])
+        items = [
+            make_item(thumbnail="https://encrypted-tbn0.gstatic.com/thumb.jpg"),
+            make_item(
+                title="第二条目",
+                url="https://other.example/page",
+                thumbnail="",
+                thumbnail_bytes=b"thumbnail",
+            ),
+        ]
+
+        await send_search_results(event, items)
+
+        self.assertEqual(event.send.await_count, 2)
+        retry_nodes = get_nodes(event.send.await_args_list[1].args[0])
+        self.assertNotIn(Image, [type(comp) for comp in retry_nodes[0].content])
+        self.assertIn(Image, [type(comp) for comp in retry_nodes[1].content])
+
     async def test_forward_failure_without_removable_image_uses_normal_chain(
         self,
     ) -> None:
         event = make_event("aiocqhttp", [RuntimeError("rejected"), None])
 
-        await send_search_results(event, [make_item()])
+        await send_search_results(event, [make_item(thumbnail="")])
 
         self.assertEqual(event.send.await_count, 2)
         get_nodes(event.send.await_args_list[0].args[0])
@@ -193,11 +213,12 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
             [RuntimeError("forward rejected"), RuntimeError("chain rejected"), None],
         )
         items = [
-            make_item(),
+            make_item(thumbnail=""),
             make_item(
                 title="第二条目",
                 url="https://other.example/page",
                 domain=None,
+                thumbnail="",
             ),
         ]
 

@@ -73,6 +73,7 @@ def build_forward_content(
     item: SearchResultItem,
     include_image: bool = True,
     image_url: str | None = None,
+    allow_remote_image: bool = True,
 ) -> list[Any]:
     """构建单个转发节点内容，支持无图降级重试"""
     content: list[Any] = [Plain(f"{idx}. {item.title}")]
@@ -87,14 +88,14 @@ def build_forward_content(
         content.append(Plain(f"\n{item.description}"))
 
     if include_image:
-        # 转发节点内 base64 图片不会上传，优先使用可直接下载的地址
         if image_url:
             content.append(Image(file=image_url))
-        elif item.thumbnail:
-            content.append(Image(file=item.thumbnail))
         elif item.thumbnail_bytes:
             b64 = base64.b64encode(item.thumbnail_bytes).decode("ascii")
             content.append(Image(file=f"base64://{b64}"))
+        elif allow_remote_image and item.thumbnail:
+            # 远程缩略图需要接收端能下载，失败时整条转发消息会被拒绝
+            content.append(Image(file=item.thumbnail))
 
     # 部分结果（如 SauceNAO 某些数据库）可能没有外部链接
     if item.url:
@@ -106,6 +107,66 @@ def _is_suspicious_forward_image(item: SearchResultItem) -> bool:
     """判定转发中可能触发失败的图片来源，优先处理 Ascii2d 结果"""
     source = (item.source or "").strip().lower()
     return source in {"ascii2d", "ascii2d search", "2d"} or "ascii2d" in source
+
+
+def _forward_node(event: AstrMessageEvent, idx: int, content: list[Any]) -> Node:
+    """构造一个转发节点"""
+    return Node(
+        name="搜图助手",
+        uin=str(event.get_self_id() or "0"),
+        content=content,
+    )
+
+
+def _build_forward_nodes(
+    event: AstrMessageEvent,
+    items: list[SearchResultItem],
+    published: dict[int, str],
+) -> list[Node]:
+    """首次发送：保留全部缩略图"""
+    return [
+        _forward_node(
+            event,
+            idx,
+            build_forward_content(idx, item, image_url=published.get(idx - 1)),
+        )
+        for idx, item in enumerate(items, start=1)
+    ]
+
+
+def _build_forward_retry_nodes(
+    event: AstrMessageEvent,
+    items: list[SearchResultItem],
+    published: dict[int, str],
+) -> tuple[list[Node], int]:
+    """失败重试：只保留能被接收端直接取到的图片.
+
+    可疑来源（如 Ascii2d）和只有远程地址、没有本地字节的缩略图都会移除，
+    因为网关需要自己下载远程图片，下载失败会导致整条转发消息被拒绝。
+    """
+    nodes: list[Node] = []
+    removed_count = 0
+    for idx, item in enumerate(items, start=1):
+        image_url = published.get(idx - 1)
+        drop_image = _is_suspicious_forward_image(item) or not (
+            image_url or item.thumbnail_bytes
+        )
+        if drop_image and (image_url or item.thumbnail_bytes or item.thumbnail):
+            removed_count += 1
+        nodes.append(
+            _forward_node(
+                event,
+                idx,
+                build_forward_content(
+                    idx,
+                    item,
+                    include_image=not drop_image,
+                    image_url=None if drop_image else image_url,
+                    allow_remote_image=False,
+                ),
+            )
+        )
+    return nodes, removed_count
 
 
 async def send_forward_message(
@@ -121,18 +182,7 @@ async def send_forward_message(
         image_urls: 下标 -> 自建图床公网地址；缺失时回落为 base64 或远程缩略图
     """
     published = image_urls or {}
-    nodes = [
-        Node(
-            name="搜图助手",
-            uin=str(event.get_self_id() or "0"),
-            content=build_forward_content(
-                idx,
-                item,
-                image_url=published.get(idx - 1),
-            ),
-        )
-        for idx, item in enumerate(items, start=1)
-    ]
+    nodes = _build_forward_nodes(event, items, published)
     if not nodes:
         return
 
@@ -140,29 +190,10 @@ async def send_forward_message(
         await event.send(event.chain_result([Nodes(nodes=nodes)]))
     except Exception as e:
         logger.warning(
-            f"[ImgExploration] 转发消息发送失败，尝试仅移除可疑图片重试: {e}"
+            f"[ImgExploration] 转发消息发送失败，尝试移除可疑或需外网下载的图片重试: {e}"
         )
 
-        # 仅剔除可疑来源图片（例如 Ascii2d），尽量保留其他策略缩略图。
-        retry_nodes: list[Node] = []
-        removed_count = 0
-        for idx, item in enumerate(items, start=1):
-            drop_image = _is_suspicious_forward_image(item)
-            if drop_image and (item.thumbnail_bytes or item.thumbnail):
-                removed_count += 1
-            retry_nodes.append(
-                Node(
-                    name="搜图助手",
-                    uin=str(event.get_self_id() or "0"),
-                    content=build_forward_content(
-                        idx,
-                        item,
-                        include_image=not drop_image,
-                        image_url=None if drop_image else published.get(idx - 1),
-                    ),
-                )
-            )
-
+        retry_nodes, removed_count = _build_forward_retry_nodes(event, items, published)
         if removed_count == 0:
             logger.warning(
                 "[ImgExploration] 未识别到可疑图片来源，保持原异常交由上层降级"
@@ -170,7 +201,7 @@ async def send_forward_message(
             raise
 
         logger.info(
-            f"[ImgExploration] 已移除 {removed_count} 张可疑来源图片，保留其他图片后重试转发"
+            f"[ImgExploration] 已移除 {removed_count} 张转发图片，保留其他图片后重试"
         )
         await event.send(event.chain_result([Nodes(nodes=retry_nodes)]))
 
