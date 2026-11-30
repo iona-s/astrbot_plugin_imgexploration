@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from astrbot.core.message.components import Image, Nodes, Plain
+from astrbot_plugin_imgexploration.core.image_host import build_image_host
 from astrbot_plugin_imgexploration.core.models import SearchResultItem
 from astrbot_plugin_imgexploration.core.result_sender import send_search_results
 
@@ -87,6 +90,57 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
         images = [comp for comp in nodes[0].content if isinstance(comp, Image)]
         self.assertEqual(len(images), 1)
         self.assertTrue(images[0].file.startswith("base64://"))
+
+    async def test_forward_uses_self_hosted_image_link(self) -> None:
+        with TemporaryDirectory() as directory:
+            image_host = build_image_host(
+                {
+                    "image_host": {
+                        "enable": True,
+                        "directory": directory,
+                        "public_base_url": "http://img.example",
+                    }
+                }
+            )
+            event = make_event("aiocqhttp")
+            item = make_item(thumbnail="", thumbnail_bytes=b"\xff\xd8\xffjpeg")
+
+            await send_search_results(event, [item], image_host)
+
+            nodes = get_nodes(event.send.await_args.args[0])
+            images = [comp for comp in nodes[0].content if isinstance(comp, Image)]
+            self.assertEqual(len(images), 1)
+            name = images[0].file.rsplit("/", 1)[-1]
+            self.assertEqual(images[0].file, f"http://img.example/{name}")
+            self.assertTrue((Path(directory) / name).is_file())
+
+    async def test_forward_falls_back_to_thumbnail_when_image_host_fails(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as directory:
+            blocker = Path(directory) / "blocked"
+            blocker.write_text("not a directory", encoding="utf-8")
+            image_host = build_image_host(
+                {
+                    "image_host": {
+                        "enable": True,
+                        "directory": str(blocker / "images"),
+                        "public_base_url": "http://img.example",
+                    }
+                }
+            )
+            event = make_event("aiocqhttp")
+            item = make_item(
+                thumbnail="https://source.example/remote-thumb.jpg",
+                thumbnail_bytes=b"\xff\xd8\xffjpeg",
+            )
+
+            await send_search_results(event, [item], image_host)
+
+            nodes = get_nodes(event.send.await_args.args[0])
+            images = [comp for comp in nodes[0].content if isinstance(comp, Image)]
+            self.assertEqual(len(images), 1)
+            self.assertEqual(images[0].file, "https://source.example/remote-thumb.jpg")
 
     async def test_forward_retry_removes_only_suspicious_source_image(
         self,

@@ -131,7 +131,9 @@ class LoggingPolicyTests(PluginTestCase):
             strategy_names=None,
             download_thumbnails=True,
         )
-        send_results.assert_awaited_once_with(event, [item])
+        send_results.assert_awaited_once_with(
+            event, [item], image_host=plugin.image_host
+        )
 
     async def test_service_logs_url_only_at_debug(self) -> None:
         strategy = SimpleNamespace(

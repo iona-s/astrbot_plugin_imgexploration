@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from astrbot_plugin_imgexploration.core.image_host import ImageHost
 from astrbot_plugin_imgexploration.core.image_wait import ImageWaitCoordinator
 from astrbot_plugin_imgexploration.core.search_cooldown import SearchCooldown
 from astrbot_plugin_imgexploration.main import ImgExplorationPlugin
@@ -107,4 +108,5 @@ class PluginTestCase(unittest.IsolatedAsyncioTestCase):
             clock=Mock(return_value=0.0),
         )
         plugin._search_cooldown = SearchCooldown(0)
+        plugin.image_host = ImageHost()
         return plugin

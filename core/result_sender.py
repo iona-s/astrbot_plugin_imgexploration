@@ -9,6 +9,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.core.message.components import Image, Node, Nodes, Plain
 
+from .image_host import ImageHost
 from .models import SearchResultItem
 from .utils import is_aiocqhttp_platform
 
@@ -16,6 +17,7 @@ from .utils import is_aiocqhttp_platform
 async def send_search_results(
     event: AstrMessageEvent,
     items: list[SearchResultItem],
+    image_host: ImageHost | None = None,
 ) -> None:
     """发送搜索结果.
 
@@ -26,10 +28,12 @@ async def send_search_results(
     Args:
         event: 消息事件
         items: 搜索结果列表
+        image_host: 自建图床；提供时转发节点改用其公网链接，base64 图片在转发中不会上传
     """
     if is_aiocqhttp_platform(event):
+        image_urls = await _publish_forward_images(image_host, items)
         try:
-            await send_forward_message(event, items)
+            await send_forward_message(event, items, image_urls)
             return
         except Exception as e:
             logger.warning(f"[ImgExploration] 合并转发发送失败，降级为普通消息: {e}")
@@ -41,10 +45,34 @@ async def send_search_results(
         await send_plain_text_message(event, items)
 
 
+async def _publish_forward_images(
+    image_host: ImageHost | None,
+    items: list[SearchResultItem],
+) -> dict[int, str]:
+    """把缩略图写入自建图床，返回 下标 -> 公网地址."""
+    if image_host is None or not image_host.enabled:
+        return {}
+
+    urls: dict[int, str] = {}
+    for index, item in enumerate(items):
+        # 只有已下载的缩略图字节可以写入图床；远程缩略图保持原地址
+        if not item.thumbnail_bytes:
+            continue
+        try:
+            url = await image_host.publish(item.thumbnail_bytes)
+        except Exception as exc:
+            logger.warning(f"[ImgExploration] 自建图床发布图片失败: {exc}")
+            continue
+        if url:
+            urls[index] = url
+    return urls
+
+
 def build_forward_content(
     idx: int,
     item: SearchResultItem,
     include_image: bool = True,
+    image_url: str | None = None,
 ) -> list[Any]:
     """构建单个转发节点内容，支持无图降级重试"""
     content: list[Any] = [Plain(f"{idx}. {item.title}")]
@@ -59,11 +87,14 @@ def build_forward_content(
         content.append(Plain(f"\n{item.description}"))
 
     if include_image:
-        if item.thumbnail_bytes:
-            b64 = base64.b64encode(item.thumbnail_bytes).decode("ascii")
-            content.append(Image(file=f"base64://{b64}"))
+        # 转发节点内 base64 图片不会上传，优先使用可直接下载的地址
+        if image_url:
+            content.append(Image(file=image_url))
         elif item.thumbnail:
             content.append(Image(file=item.thumbnail))
+        elif item.thumbnail_bytes:
+            b64 = base64.b64encode(item.thumbnail_bytes).decode("ascii")
+            content.append(Image(file=f"base64://{b64}"))
 
     # 部分结果（如 SauceNAO 某些数据库）可能没有外部链接
     if item.url:
@@ -80,18 +111,25 @@ def _is_suspicious_forward_image(item: SearchResultItem) -> bool:
 async def send_forward_message(
     event: AstrMessageEvent,
     items: list[SearchResultItem],
+    image_urls: dict[int, str] | None = None,
 ) -> None:
     """使用合并转发消息发送结果 (aiocqhttp 平台).
 
     Args:
         event: 消息事件
         items: 搜索结果列表
+        image_urls: 下标 -> 自建图床公网地址；缺失时回落为 base64 或远程缩略图
     """
+    published = image_urls or {}
     nodes = [
         Node(
             name="搜图助手",
             uin=str(event.get_self_id() or "0"),
-            content=build_forward_content(idx, item),
+            content=build_forward_content(
+                idx,
+                item,
+                image_url=published.get(idx - 1),
+            ),
         )
         for idx, item in enumerate(items, start=1)
     ]
@@ -120,6 +158,7 @@ async def send_forward_message(
                         idx,
                         item,
                         include_image=not drop_image,
+                        image_url=None if drop_image else published.get(idx - 1),
                     ),
                 )
             )

@@ -635,7 +635,9 @@ class LLMToolsTests(PluginTestCase):
                 strategy_names=["sauce"],
                 download_thumbnails=True,
             )
-            mock_send.assert_awaited_once_with(event, [item])
+            mock_send.assert_awaited_once_with(
+                event, [item], image_host=plugin.image_host
+            )
 
     async def test_tool_search_image_continues_after_notice_send_failure(
         self,
@@ -680,7 +682,7 @@ class LLMToolsTests(PluginTestCase):
             [await_call.args for await_call in event.send.await_args_list],
             [(notice,) for notice in notices],
         )
-        mock_send.assert_awaited_once_with(event, [item])
+        mock_send.assert_awaited_once_with(event, [item], image_host=plugin.image_host)
         plugin.service.explore.assert_awaited_once_with(
             source_url,
             strategy_names=None,
