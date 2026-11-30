@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
-import contextlib
 from typing import Any
 
 from astrbot.api import logger
@@ -46,6 +46,10 @@ async def send_search_results(
         await send_plain_text_message(event, items)
 
 
+# OneBot 接口偶尔会一直不返回，超时按失败处理，避免整次回复被拖住
+_QQ_ACTION_TIMEOUT_SECONDS = 15
+
+
 async def _prepare_forward_images(
     event: AstrMessageEvent,
     items: list[SearchResultItem],
@@ -53,18 +57,46 @@ async def _prepare_forward_images(
 ) -> dict[int, str]:
     """准备转发节点使用的图片地址.
 
-    优先走 QQ 自己的图床：合并转发节点内的图片由网关上传时会被拒绝
-    （highway error_code=921），而普通消息的图片上传正常。自建图床兜底。
+    默认优先走 QQ 自己的图床：合并转发节点内的图片由网关上传时会被拒绝
+    （highway error_code=921），卡片里的图片显示「图片已过期」，而普通消息的
+    图片上传正常。配置 prefer_local_urls 时先用自己的图床地址，缺失的条目再补 QQ。
     """
-    urls = await _upload_forward_images_via_qq(event, items)
-    if urls:
-        return urls
-    return await _publish_forward_images(image_host, items)
+    host_ready = image_host is not None and image_host.enabled
+    urls: dict[int, str] = {}
+    if host_ready and image_host is not None and image_host.prefer_local_urls:
+        urls.update(await _publish_forward_images(image_host, items))
+
+    pending_qq = [
+        index
+        for index, item in enumerate(items)
+        if item.thumbnail_bytes and index not in urls
+    ]
+    if pending_qq:
+        urls.update(await _upload_forward_images_via_qq(event, items, pending_qq))
+
+    if host_ready and image_host is not None and not image_host.prefer_local_urls:
+        # QQ 只返回部分地址时，剩下的条目仍写进自建图床
+        missing = [
+            index
+            for index, item in enumerate(items)
+            if item.thumbnail_bytes and index not in urls
+        ]
+        if missing:
+            urls.update(await _publish_forward_images(image_host, items, missing))
+    return urls
+
+
+async def _call_bot_action(call_action: Any, action: str, **payload: Any) -> Any:
+    """调用 OneBot 接口；超时视为失败."""
+    return await asyncio.wait_for(
+        call_action(action, **payload), timeout=_QQ_ACTION_TIMEOUT_SECONDS
+    )
 
 
 async def _upload_forward_images_via_qq(
     event: AstrMessageEvent,
     items: list[SearchResultItem],
+    indexes: list[int],
 ) -> dict[int, str]:
     """把缩略图发给机器人自己换取 QQ 图片地址，随后删除临时消息."""
     bot = getattr(event, "bot", None)
@@ -73,10 +105,27 @@ async def _upload_forward_images_via_qq(
     if call_action is None or not self_id.isdigit():
         return {}
 
-    indexes = [index for index, item in enumerate(items) if item.thumbnail_bytes]
-    if not indexes:
+    targets = [index for index in indexes if items[index].thumbnail_bytes]
+    if not targets:
         return {}
 
+    urls = await _upload_image_batch(call_action, self_id, items, targets)
+    if urls:
+        return urls
+
+    # 一张不合法的图片会让整批上传失败，逐张重试尽量拿到可用地址
+    for index in targets:
+        urls.update(await _upload_image_batch(call_action, self_id, items, [index]))
+    return urls
+
+
+async def _upload_image_batch(
+    call_action: Any,
+    self_id: str,
+    items: list[SearchResultItem],
+    indexes: list[int],
+) -> dict[int, str]:
+    """把一批缩略图作为一条临时私聊消息发出，返回 QQ 分配的图片地址."""
     chain = [
         {
             "type": "image",
@@ -90,47 +139,66 @@ async def _upload_forward_images_via_qq(
 
     message_id = None
     try:
-        sent = await call_action(
-            "send_private_msg", user_id=int(self_id), message=chain
+        sent = await _call_bot_action(
+            call_action, "send_private_msg", user_id=int(self_id), message=chain
         )
-        message_id = (sent or {}).get("message_id")
+        message_id = sent.get("message_id") if isinstance(sent, dict) else None
         if message_id is None:
             return {}
-        fetched = await call_action("get_msg", message_id=message_id)
+        fetched = await _call_bot_action(call_action, "get_msg", message_id=message_id)
     except Exception as e:
         logger.warning(f"[ImgExploration] 预上传转发缩略图失败，改用其他地址: {e}")
         return {}
     finally:
         if message_id is not None:
-            # 临时消息只用来换取地址，失败也不影响结果发送
-            with contextlib.suppress(Exception):
-                await call_action("delete_msg", message_id=message_id)
+            await _delete_temp_message(call_action, message_id)
 
-    segments = (fetched or {}).get("message") or []
-    urls = [
-        (segment.get("data") or {}).get("url", "")
-        for segment in segments
-        if isinstance(segment, dict) and segment.get("type") == "image"
-    ]
+    return _map_qq_image_urls(fetched, indexes)
+
+
+def _map_qq_image_urls(fetched: Any, indexes: list[int]) -> dict[int, str]:
+    """从 get_msg 结果里按顺序取出图片地址."""
+    segments = fetched.get("message") if isinstance(fetched, dict) else None
+    if not isinstance(segments, list):
+        return {}
+
+    urls: list[str] = []
+    for segment in segments:
+        if not isinstance(segment, dict) or segment.get("type") != "image":
+            continue
+        data = segment.get("data")
+        url = data.get("url") if isinstance(data, dict) else None
+        urls.append(url if isinstance(url, str) else "")
+
     if len(urls) != len(indexes):
         return {}
     return {
         index: url
         for index, url in zip(indexes, urls, strict=False)
-        if isinstance(url, str) and url.startswith("http")
+        if url.startswith("http")
     }
+
+
+async def _delete_temp_message(call_action: Any, message_id: Any) -> None:
+    """删除临时消息；失败只记日志，避免私聊里堆积图片却无人察觉."""
+    try:
+        await _call_bot_action(call_action, "delete_msg", message_id=message_id)
+    except Exception as e:
+        logger.warning(f"[ImgExploration] 删除临时缩略图消息失败: {e}")
 
 
 async def _publish_forward_images(
     image_host: ImageHost | None,
     items: list[SearchResultItem],
+    indexes: list[int] | None = None,
 ) -> dict[int, str]:
     """把缩略图写入自建图床，返回 下标 -> 公网地址."""
     if image_host is None or not image_host.enabled:
         return {}
 
     urls: dict[int, str] = {}
-    for index, item in enumerate(items):
+    for index in range(len(items)) if indexes is None else indexes:
+        item = items[index]
         # 只有已下载的缩略图字节可以写入图床；远程缩略图保持原地址
         if not item.thumbnail_bytes:
             continue
@@ -224,9 +292,8 @@ def _build_forward_retry_nodes(
     removed_count = 0
     for idx, item in enumerate(items, start=1):
         image_url = published.get(idx - 1)
-        drop_image = _is_suspicious_forward_image(item) or not (
-            image_url or item.thumbnail_bytes
-        )
+        # 重试时只保留接收端能直接下载的图片；base64 在卡片里同样显示不出来
+        drop_image = _is_suspicious_forward_image(item) or not image_url
         if drop_image and (image_url or item.thumbnail_bytes or item.thumbnail):
             removed_count += 1
         nodes.append(

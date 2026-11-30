@@ -79,6 +79,29 @@ class ImageHostPublishTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await image_host.publish(JPEG_BYTES))
             self.assertEqual(list(Path(directory).iterdir()), [])
 
+    async def test_reused_file_refreshes_cleanup_timestamp(self) -> None:
+        with TemporaryDirectory() as directory:
+            image_host = build_image_host(make_config(directory))
+            url = await image_host.publish(JPEG_BYTES)
+            assert url is not None
+            published = Path(directory) / url.rsplit("/", 1)[-1]
+            old_mtime = 1_600_000_000
+            os.utime(published, (old_mtime, old_mtime))
+
+            await image_host.publish(JPEG_BYTES)
+
+            # 复用时刷新时间，避免清理任务刚把要用的图片删掉
+            self.assertGreater(published.stat().st_mtime, old_mtime)
+
+    async def test_prefer_local_urls_is_read_from_config(self) -> None:
+        with TemporaryDirectory() as directory:
+            self.assertFalse(build_image_host(make_config(directory)).prefer_local_urls)
+
+            config = make_config(directory)
+            config["image_host"]["prefer_local_urls"] = True
+
+            self.assertTrue(build_image_host(config).prefer_local_urls)
+
     async def test_configuration_without_public_base_url_stays_disabled(self) -> None:
         with TemporaryDirectory() as directory:
             image_host = build_image_host(make_config(directory, base_url=""))

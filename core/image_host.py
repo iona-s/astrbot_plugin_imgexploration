@@ -16,6 +16,7 @@ from .config import get_nested_config
 from .constant import (
     DEFAULT_IMAGE_HOST_DIRECTORY,
     DEFAULT_IMAGE_HOST_ENABLE,
+    DEFAULT_IMAGE_HOST_PREFER_LOCAL_URLS,
     DEFAULT_IMAGE_HOST_PUBLIC_BASE_URL,
 )
 
@@ -48,10 +49,16 @@ class ImageHost:
     转发中的图片必须是可以被接收端直接下载的 HTTP 地址。
     """
 
-    def __init__(self, directory: str = "", public_base_url: str = "") -> None:
+    def __init__(
+        self,
+        directory: str = "",
+        public_base_url: str = "",
+        prefer_local_urls: bool = False,
+    ) -> None:
         """初始化图床；目录或公网前缀为空时图床不可用."""
         self._directory = Path(directory).expanduser() if directory else None
         self._public_base_url = public_base_url.rstrip("/")
+        self.prefer_local_urls = prefer_local_urls
         self._warned = False
 
     @property
@@ -86,12 +93,16 @@ class ImageHost:
     def _write(path: Path, data: bytes) -> None:
         """原子写入，同一张图片重复出现时直接复用已有文件."""
         if path.exists() and path.stat().st_size == len(data):
-            # 兼容旧版本写入的不可读文件
             with contextlib.suppress(OSError):
+                # 兼容旧版本写入的不可读文件
                 os.chmod(path, 0o644)
-            return
+                # 复用旧文件时刷新时间，避免清理任务把刚用到的图片删掉
+                os.utime(path)
 
         path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            # 目录可能被更严格的 umask 建成 0700，Web 服务器需要能进入
+            os.chmod(path.parent, 0o755)  # noqa: S103
         handle_fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
         try:
             with os.fdopen(handle_fd, "wb") as handle:
@@ -125,7 +136,16 @@ def build_image_host(config: dict[str, Any]) -> ImageHost:
             "[ImgExploration] 自建图床公网前缀需以 http:// 或 https:// 开头，已跳过"
         )
         return ImageHost()
-    return ImageHost(directory, base_url)
+    prefer_local_urls = (
+        get_nested_config(
+            config,
+            "image_host",
+            "prefer_local_urls",
+            default=DEFAULT_IMAGE_HOST_PREFER_LOCAL_URLS,
+        )
+        is True
+    )
+    return ImageHost(directory, base_url, prefer_local_urls)
 
 
 def _get_setting(config: dict[str, Any], key: str, default: str) -> str:

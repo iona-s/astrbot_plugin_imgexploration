@@ -514,6 +514,12 @@
         "description": "图片写入目录",
         "hint": "插件进程可写，并与 Web 服务器对外提供的目录一致；图片按内容摘要命名，可定期清理。",
         "default": ""
+      },
+      "prefer_local_urls": {
+        "type": "bool",
+        "description": "优先使用自建图床链接",
+        "hint": "默认先用 QQ 上传后的图片地址，因为部分网关无法上传转发节点内的图片；开启后优先使用上面的公网链接，缺失的条目才回退 QQ。",
+        "default": false
       }
     }
   },

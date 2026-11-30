@@ -147,7 +147,7 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(images), 1)
             self.assertTrue(images[0].file.startswith("base64://"))
 
-    async def test_forward_retry_removes_only_suspicious_source_image(
+    async def test_forward_retry_drops_images_without_published_url(
         self,
     ) -> None:
         event = make_event("aiocqhttp", [RuntimeError("rejected"), None])
@@ -165,17 +165,49 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(event.send.await_count, 2)
         retry_nodes = get_nodes(event.send.await_args_list[1].args[0])
-        self.assertNotIn(
-            Image,
-            [type(comp) for comp in retry_nodes[0].content],
-        )
-        self.assertIn(
-            Image,
-            [type(comp) for comp in retry_nodes[1].content],
-        )
         for node in retry_nodes:
+            self.assertNotIn(
+                Image,
+                [type(comp) for comp in node.content],
+            )
             texts = get_plain_texts(node.content)
             self.assertIn("链接:", texts[-1])
+
+    async def test_forward_retry_keeps_published_images(self) -> None:
+        with TemporaryDirectory() as directory:
+            image_host = build_image_host(
+                {
+                    "image_host": {
+                        "enable": True,
+                        "directory": directory,
+                        "public_base_url": "http://img.example",
+                    }
+                }
+            )
+            event = make_event("aiocqhttp", [RuntimeError("rejected"), None])
+            items = [
+                make_item(thumbnail="https://encrypted-tbn0.gstatic.com/thumb.jpg"),
+                make_item(
+                    title="第二条目",
+                    url="https://other.example/page",
+                    thumbnail="",
+                    thumbnail_bytes=b"\xff\xd8\xffthumbnail",
+                ),
+            ]
+
+            await send_search_results(event, items, image_host)
+
+            self.assertEqual(event.send.await_count, 2)
+            retry_nodes = get_nodes(event.send.await_args_list[1].args[0])
+            self.assertNotIn(
+                Image,
+                [type(comp) for comp in retry_nodes[0].content],
+            )
+            images = [
+                comp for comp in retry_nodes[1].content if isinstance(comp, Image)
+            ]
+            self.assertEqual(len(images), 1)
+            self.assertTrue(images[0].file.startswith("http://img.example/"))
 
     async def test_forward_uses_qq_uploaded_image_url(self) -> None:
         bot = SimpleNamespace(call_action=AsyncMock())
@@ -221,24 +253,77 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(images), 1)
         self.assertTrue(images[0].file.startswith("base64://"))
 
-    async def test_forward_retry_drops_remote_only_thumbnails(self) -> None:
-        event = make_event("aiocqhttp", [RuntimeError("rejected"), None])
-        items = [
-            make_item(thumbnail="https://encrypted-tbn0.gstatic.com/thumb.jpg"),
-            make_item(
-                title="第二条目",
-                url="https://other.example/page",
-                thumbnail="",
-                thumbnail_bytes=b"thumbnail",
-            ),
-        ]
+    async def test_forward_prefers_local_urls_when_configured(self) -> None:
+        with TemporaryDirectory() as directory:
+            image_host = build_image_host(
+                {
+                    "image_host": {
+                        "enable": True,
+                        "directory": directory,
+                        "public_base_url": "http://img.example",
+                        "prefer_local_urls": True,
+                    }
+                }
+            )
+            bot = SimpleNamespace(call_action=AsyncMock())
+            event = make_event("aiocqhttp", bot=bot)
+            item = make_item(thumbnail="", thumbnail_bytes=b"\xff\xd8\xffjpeg")
 
-        await send_search_results(event, items)
+            await send_search_results(event, [item], image_host)
 
-        self.assertEqual(event.send.await_count, 2)
-        retry_nodes = get_nodes(event.send.await_args_list[1].args[0])
-        self.assertNotIn(Image, [type(comp) for comp in retry_nodes[0].content])
-        self.assertIn(Image, [type(comp) for comp in retry_nodes[1].content])
+            nodes = get_nodes(event.send.await_args.args[0])
+            images = [comp for comp in nodes[0].content if isinstance(comp, Image)]
+            self.assertEqual(len(images), 1)
+            self.assertTrue(images[0].file.startswith("http://img.example/"))
+            bot.call_action.assert_not_called()
+
+    async def test_forward_fills_missing_qq_urls_from_image_host(self) -> None:
+        with TemporaryDirectory() as directory:
+            image_host = build_image_host(
+                {
+                    "image_host": {
+                        "enable": True,
+                        "directory": directory,
+                        "public_base_url": "http://img.example",
+                    }
+                }
+            )
+            bot = SimpleNamespace(call_action=AsyncMock())
+            bot.call_action.side_effect = [
+                {"message_id": 7},
+                {
+                    "message": [
+                        {
+                            "type": "image",
+                            "data": {
+                                "url": "https://multimedia.nt.qq.com.cn/download?fileid=1"
+                            },
+                        },
+                        {"type": "image", "data": {"url": ""}},
+                    ]
+                },
+                None,
+            ]
+            event = make_event("aiocqhttp", bot=bot)
+            items = [
+                make_item(thumbnail="", thumbnail_bytes=b"\xff\xd8\xffone"),
+                make_item(
+                    title="第二条目",
+                    url="https://other.example/page",
+                    thumbnail="",
+                    thumbnail_bytes=b"\xff\xd8\xfftwo",
+                ),
+            ]
+
+            await send_search_results(event, items, image_host)
+
+            nodes = get_nodes(event.send.await_args.args[0])
+            first = [comp for comp in nodes[0].content if isinstance(comp, Image)]
+            second = [comp for comp in nodes[1].content if isinstance(comp, Image)]
+            self.assertTrue(
+                first[0].file.startswith("https://multimedia.nt.qq.com.cn/")
+            )
+            self.assertTrue(second[0].file.startswith("http://img.example/"))
 
     async def test_forward_failure_without_removable_image_uses_normal_chain(
         self,

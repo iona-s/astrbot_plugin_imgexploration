@@ -32,6 +32,8 @@ DEFAULT_ALLOW_ASTRBOT_TEMP_IMAGES = False
 DEFAULT_IMAGE_HOST_ENABLE = False
 DEFAULT_IMAGE_HOST_PUBLIC_BASE_URL = ""
 DEFAULT_IMAGE_HOST_DIRECTORY = ""
+# 默认先用 QQ 自己的图床地址：部分网关无法上传转发节点内的图片
+DEFAULT_IMAGE_HOST_PREFER_LOCAL_URLS = False
 
 # ==============================================================================
 # 图片上下文
