@@ -492,6 +492,37 @@
     },
     "invisible": true
   },
+  "image_host": {
+    "type": "object",
+    "description": "自建图床",
+    "hint": "合并转发里的图片要由接收端按链接下载，base64 图片不会上传，显示为「图片已过期」。启用后插件先把缩略图写入该目录，再发送公网链接。",
+    "items": {
+      "enable": {
+        "type": "bool",
+        "description": "启用自建图床",
+        "hint": "需要本机有可公网访问的静态目录，例如 Nginx 指向下面的目录。",
+        "default": false
+      },
+      "public_base_url": {
+        "type": "string",
+        "description": "公网访问前缀",
+        "hint": "例如 http://1.2.3.4，不要以 / 结尾；插件会拼接 32 位文件名。",
+        "default": ""
+      },
+      "directory": {
+        "type": "string",
+        "description": "图片写入目录",
+        "hint": "插件进程可写，并与 Web 服务器对外提供的目录一致；图片按内容摘要命名，可定期清理。",
+        "default": ""
+      },
+      "prefer_local_urls": {
+        "type": "bool",
+        "description": "优先使用自建图床链接",
+        "hint": "默认先用 QQ 上传后的图片地址，因为部分网关无法上传转发节点内的图片；开启后优先使用上面的公网链接，缺失的条目才回退 QQ。",
+        "default": false
+      }
+    }
+  },
   "config_version": {
     "type": "int",
     "default": 1,

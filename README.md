@@ -155,6 +155,44 @@
 | `allow_local_file_access` | 布尔值 | 允许读取本地文件 | `false` |
 | `allow_astrbot_temp_images` | 布尔值 | 允许读取 AstrBot 下载到 `data/temp` 的图片 | `false` |
 
+### 自建图床（`image_host`）
+
+| 配置项 | 类型 | 说明 | 默认值 |
+|--------|------|------|--------|
+| `enable` | 布尔值 | 启用自建图床 | `false` |
+| `public_base_url` | 字符串 | 图片的公网访问前缀，如 `http://1.2.3.4`，不要以 `/` 结尾 | 空 |
+| `directory` | 字符串 | 图片写入目录，需由 Web 服务器以同一路径对外提供 | 空 |
+| `prefer_local_urls` | 布尔值 | 优先使用自建图床链接，缺失的条目才回退 QQ 上传 | `false` |
+
+QQ、OneBot 的合并转发消息不会上传节点内的 `base64` 图片，接收端只会显示「图片已过期」。启用后插件先把缩略图写入 `directory`（文件名取图片内容的 SHA-256 前 32 位），再把公网链接放进转发节点；写入失败时回退到可下载的缩略图地址。
+
+目录需要插件进程可写，并由 Nginx 等 Web 服务器对外提供，例如：
+
+```nginx
+server {
+    listen 80;
+    server_name _;
+    root /var/www/imgs;
+    autoindex off;
+
+    location ~ "^/[0-9a-f]{32}\.(jpg|png|webp|gif)$" {
+        try_files $uri =404;
+        add_header Cache-Control "public, max-age=172800";
+        add_header X-Content-Type-Options "nosniff";
+    }
+
+    location / { return 404; }
+}
+```
+
+插件不会删除已写入的图片；文件名固定为内容摘要，重复的图片复用同一个文件，可用 `find /var/www/imgs -type f -mmin +1440 -delete` 之类的定时任务清理 24 小时前的文件。
+
+合并转发被拒绝时，插件会去掉需要接收端另行下载的远程缩略图（以及 Ascii2d 等可疑来源的图片）后重试一次；仍然失败才降级为普通消息。
+
+QQ 网关直接上传合并转发节点内的图片并不总是可靠（例如 NotRainMeow 会返回 highway `error_code=921`，卡片里的图片显示「图片已过期」）。因此发送卡片前，插件会先把缩略图作为普通消息发给机器人自己，取回 QQ 图片地址后立即撤回该消息，再把地址写进转发节点；这一步失败时才使用自建图床的链接。
+
+如果你的网关能正常上传转发节点内的图片，又希望图片只留在自己的服务器，可以开启 `prefer_local_urls`：插件会优先使用自建图床链接，只有发布失败的条目才回退到 QQ 上传。目录由插件创建时会修正为 `0755`，重复使用同一张图片时会刷新文件时间，避免被清理任务误删。
+
 ---
 
 ## ⚠️ 隐私说明
@@ -184,6 +222,8 @@ AstrBot 4.26.0–4.28.0 会在消息处理完后删除这些图片，之后的 L
 - 图片内容会暴露给 Catbox 第三方服务
 - 上传后的图片 URL 可能被他人访问
 - Catbox 服务条款请参考：https://catbox.moe
+
+启用「自建图床」时，搜图结果的缩略图只写入你自己的服务器，不会上传给第三方；链接本身是公开可访问的。
 
 ---
 

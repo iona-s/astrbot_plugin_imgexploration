@@ -38,6 +38,7 @@ from .core.constant import (
     DEFAULT_TRACE_MOE_INCLUDE_IN_DEFAULT,
 )
 from .core.image_context import ImageRequest, get_image_context_manager
+from .core.image_host import build_image_host
 from .core.service import ImgExplorationService
 from .core.utils import (
     _sanitize_url_for_logging,
@@ -96,6 +97,8 @@ class ImgExplorationPlugin(Star):
         # 应用网络与图片上下文配置，并按配置初始化搜图策略
         apply_runtime_settings(self.config)
         self.strategies = build_strategies(self.config)
+        # 合并转发里的 base64 图片不会上传，自建图床把缩略图换成可直接下载的链接
+        self.image_host = build_image_host(self.config)
 
         # 初始化搜索服务
         include_trace = (
@@ -531,7 +534,11 @@ class ImgExplorationPlugin(Star):
         if not llm_only:
             if response_mode == LLM_RESPONSE_RESULTS_ONLY:
                 await self._send_user_notices(event, result.user_notices)
-            await result_sender.send_search_results(event, result.items)
+            await result_sender.send_search_results(
+                event,
+                result.items,
+                image_host=self.image_host,
+            )
 
             # 返回 None 会让 AstrBot 结束 Agent Loop，避免模型再次复述结果。
             if response_mode == LLM_RESPONSE_RESULTS_ONLY:
@@ -828,5 +835,9 @@ class ImgExplorationPlugin(Star):
         if not result.items:
             return "未找到相关图片来源，请尝试更换图片或稍后重试。"
 
-        await result_sender.send_search_results(event, result.items)
+        await result_sender.send_search_results(
+            event,
+            result.items,
+            image_host=self.image_host,
+        )
         return None

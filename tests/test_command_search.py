@@ -438,7 +438,11 @@ class CommandSearchRunnerTests(PluginTestCase):
             timeline.append(("convert", source))
             return "https://image.example/source.jpg"
 
-        async def send_results(_event: object, items: list[SearchResultItem]) -> None:
+        async def send_results(
+            _event: object,
+            items: list[SearchResultItem],
+            **_kwargs: object,
+        ) -> None:
             timeline.append(("results", items))
 
         event = FakeEvent(timeline)
@@ -600,7 +604,11 @@ class CommandSearchRunnerTests(PluginTestCase):
         plugin = self.make_plugin(service)
         event = FakeEvent(timeline)
 
-        async def send_results(_event: object, items: list[SearchResultItem]) -> None:
+        async def send_results(
+            _event: object,
+            items: list[SearchResultItem],
+            **_kwargs: object,
+        ) -> None:
             timeline.append(("results", items))
 
         with (
