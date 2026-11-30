@@ -27,13 +27,18 @@ def make_item(**overrides: object) -> SearchResultItem:
     return SearchResultItem(**values)
 
 
-def make_event(platform: str, side_effect: object = None) -> SimpleNamespace:
+def make_event(
+    platform: str,
+    side_effect: object = None,
+    bot: object = None,
+) -> SimpleNamespace:
     return SimpleNamespace(
         get_platform_name=Mock(return_value=platform),
         get_self_id=Mock(return_value="10001"),
         chain_result=Mock(side_effect=lambda chain: chain),
         plain_result=Mock(side_effect=lambda text: text),
         send=AsyncMock(side_effect=side_effect),
+        bot=bot,
     )
 
 
@@ -171,6 +176,50 @@ class ResultSenderContractTests(unittest.IsolatedAsyncioTestCase):
         for node in retry_nodes:
             texts = get_plain_texts(node.content)
             self.assertIn("链接:", texts[-1])
+
+    async def test_forward_uses_qq_uploaded_image_url(self) -> None:
+        bot = SimpleNamespace(call_action=AsyncMock())
+        bot.call_action.side_effect = [
+            {"message_id": 42},
+            {
+                "message": [
+                    {
+                        "type": "image",
+                        "data": {
+                            "url": "https://multimedia.nt.qq.com.cn/download?fileid=1"
+                        },
+                    }
+                ]
+            },
+            None,
+        ]
+        event = make_event("aiocqhttp", bot=bot)
+        item = make_item(thumbnail="", thumbnail_bytes=b"\xff\xd8\xffjpeg")
+
+        await send_search_results(event, [item])
+
+        nodes = get_nodes(event.send.await_args.args[0])
+        images = [comp for comp in nodes[0].content if isinstance(comp, Image)]
+        self.assertEqual(len(images), 1)
+        self.assertEqual(
+            images[0].file,
+            "https://multimedia.nt.qq.com.cn/download?fileid=1",
+        )
+        actions = [call.args[0] for call in bot.call_action.call_args_list]
+        self.assertEqual(actions, ["send_private_msg", "get_msg", "delete_msg"])
+        self.assertEqual(bot.call_action.call_args_list[0].kwargs["user_id"], 10001)
+
+    async def test_forward_falls_back_when_qq_upload_fails(self) -> None:
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=RuntimeError("nope")))
+        event = make_event("aiocqhttp", bot=bot)
+        item = make_item(thumbnail="", thumbnail_bytes=b"\xff\xd8\xffjpeg")
+
+        await send_search_results(event, [item])
+
+        nodes = get_nodes(event.send.await_args.args[0])
+        images = [comp for comp in nodes[0].content if isinstance(comp, Image)]
+        self.assertEqual(len(images), 1)
+        self.assertTrue(images[0].file.startswith("base64://"))
 
     async def test_forward_retry_drops_remote_only_thumbnails(self) -> None:
         event = make_event("aiocqhttp", [RuntimeError("rejected"), None])

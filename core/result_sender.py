@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 from typing import Any
 
 from astrbot.api import logger
@@ -31,7 +32,7 @@ async def send_search_results(
         image_host: 自建图床；提供时转发节点改用其公网链接，base64 图片在转发中不会上传
     """
     if is_aiocqhttp_platform(event):
-        image_urls = await _publish_forward_images(image_host, items)
+        image_urls = await _prepare_forward_images(event, items, image_host)
         try:
             await send_forward_message(event, items, image_urls)
             return
@@ -43,6 +44,81 @@ async def send_search_results(
     except Exception as e:
         logger.error(f"[ImgExploration] 普通消息发送失败，降级为纯文本: {e}")
         await send_plain_text_message(event, items)
+
+
+async def _prepare_forward_images(
+    event: AstrMessageEvent,
+    items: list[SearchResultItem],
+    image_host: ImageHost | None,
+) -> dict[int, str]:
+    """准备转发节点使用的图片地址.
+
+    优先走 QQ 自己的图床：合并转发节点内的图片由网关上传时会被拒绝
+    （highway error_code=921），而普通消息的图片上传正常。自建图床兜底。
+    """
+    urls = await _upload_forward_images_via_qq(event, items)
+    if urls:
+        return urls
+    return await _publish_forward_images(image_host, items)
+
+
+async def _upload_forward_images_via_qq(
+    event: AstrMessageEvent,
+    items: list[SearchResultItem],
+) -> dict[int, str]:
+    """把缩略图发给机器人自己换取 QQ 图片地址，随后删除临时消息."""
+    bot = getattr(event, "bot", None)
+    call_action = getattr(bot, "call_action", None)
+    self_id = str(event.get_self_id() or "")
+    if call_action is None or not self_id.isdigit():
+        return {}
+
+    indexes = [index for index, item in enumerate(items) if item.thumbnail_bytes]
+    if not indexes:
+        return {}
+
+    chain = [
+        {
+            "type": "image",
+            "data": {
+                "file": "base64://"
+                + base64.b64encode(items[index].thumbnail_bytes or b"").decode("ascii")
+            },
+        }
+        for index in indexes
+    ]
+
+    message_id = None
+    try:
+        sent = await call_action(
+            "send_private_msg", user_id=int(self_id), message=chain
+        )
+        message_id = (sent or {}).get("message_id")
+        if message_id is None:
+            return {}
+        fetched = await call_action("get_msg", message_id=message_id)
+    except Exception as e:
+        logger.warning(f"[ImgExploration] 预上传转发缩略图失败，改用其他地址: {e}")
+        return {}
+    finally:
+        if message_id is not None:
+            # 临时消息只用来换取地址，失败也不影响结果发送
+            with contextlib.suppress(Exception):
+                await call_action("delete_msg", message_id=message_id)
+
+    segments = (fetched or {}).get("message") or []
+    urls = [
+        (segment.get("data") or {}).get("url", "")
+        for segment in segments
+        if isinstance(segment, dict) and segment.get("type") == "image"
+    ]
+    if len(urls) != len(indexes):
+        return {}
+    return {
+        index: url
+        for index, url in zip(indexes, urls, strict=False)
+        if isinstance(url, str) and url.startswith("http")
+    }
 
 
 async def _publish_forward_images(
